@@ -1858,18 +1858,13 @@
       soundLabel.textContent = soundEnabled ? "Som ligado" : "Sem som";
       if (soundEnabled) {
         ensureAudio();
-        tryStartMusic();
+        if (isOpened) tryStartMusic();
       } else {
         stopAllMusic();
       }
     });
 
-    // Unlock audio on first tap/click anywhere on the page
-    function firstUserGestureUnlock() {
-      tryStartMusic();
-    }
-    document.addEventListener("touchend", firstUserGestureUnlock, { passive: true, once: true });
-    document.addEventListener("click", firstUserGestureUnlock, { passive: true, once: true });
+    // A música dispara exclusivamente ao quebrar o lacre e abrir a carta (triggerOpenSequence).
 
     function isUnlockedNow() {
       return isTestUnlocked || Date.now() >= unlockMs;
