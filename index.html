@@ -1155,7 +1155,7 @@
 </head>
 <body>
   <canvas id="sparkleCanvas" aria-hidden="true"></canvas>
-  <audio id="bgMusic" preload="auto" loop></audio>
+  <audio id="bgMusic" preload="auto" loop playsinline webkit-playsinline></audio>
 
   <div class="top-bar">
     <div class="top-pill" id="routeBadge" aria-label="Rota postal">
@@ -1678,100 +1678,164 @@
       noise.stop(now + duration);
     }
 
-    // Background music engine (plays from CONFIG.musicStartSeconds on first tap)
+    // iOS-Safari & WhatsApp-WebView proof background music engine
+    // Uses Web Audio API (seamless loop + real GainNode fade-in on iPhone!)
+    // with synchronous <audio> fallback.
     const bgMusic = document.getElementById("bgMusic");
     const musicPillBtn = document.getElementById("musicPillBtn");
     const musicPillText = document.getElementById("musicPillText");
     let musicStarted = false;
-    let musicAvailable = false;
-    let fadeTimer = null;
+    let musicAvailable = Boolean(CONFIG.musicFile);
+    let musicBuffer = null;
+    let musicDecodePromise = null;
+    let musicSource = null;
+    let musicGain = null;
+    let musicPlaying = false;
 
     if (CONFIG.musicFile) {
-      bgMusic.src = CONFIG.musicFile;
-      bgMusic.volume = 0;
       musicPillText.textContent = CONFIG.musicTitle.split("—")[0].trim();
-
-      bgMusic.addEventListener("canplay", () => {
-        musicAvailable = true;
-        musicPillBtn.classList.remove("hidden");
-      });
-
-      bgMusic.addEventListener("error", () => {
-        musicAvailable = false;
-        musicPillBtn.classList.add("hidden");
-      });
-
-      bgMusic.addEventListener("play", () => {
-        musicPillBtn.classList.add("playing");
-      });
-
-      bgMusic.addEventListener("pause", () => {
-        musicPillBtn.classList.remove("playing");
-      });
+      musicPillBtn.classList.remove("hidden");
+      bgMusic.src = CONFIG.musicFile;
     }
 
-    function fadeInMusic() {
-      if (fadeTimer) clearInterval(fadeTimer);
-      const target = Math.max(0.05, Math.min(1, CONFIG.musicVolume || 0.42));
-      const step = target / 18;
-      bgMusic.volume = 0;
-      fadeTimer = setInterval(() => {
-        if (!soundEnabled || bgMusic.paused) {
-          clearInterval(fadeTimer);
-          return;
+    function base64DataUriToArrayBuffer(dataUri) {
+      const base64 = dataUri.split(",")[1];
+      const binary = atob(base64);
+      const len = binary.length;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return bytes.buffer;
+    }
+
+    function getDecodedMusicBuffer(ctx) {
+      if (musicBuffer) return Promise.resolve(musicBuffer);
+      if (musicDecodePromise) return musicDecodePromise;
+      musicDecodePromise = new Promise((resolve, reject) => {
+        try {
+          let abPromise;
+          if (CONFIG.musicFile.startsWith("data:")) {
+            abPromise = Promise.resolve(base64DataUriToArrayBuffer(CONFIG.musicFile));
+          } else {
+            abPromise = fetch(CONFIG.musicFile).then((r) => r.arrayBuffer());
+          }
+          abPromise
+            .then((ab) => {
+              const copy = ab.slice(0);
+              const res = ctx.decodeAudioData(
+                copy,
+                (buf) => { musicBuffer = buf; resolve(buf); },
+                (err) => reject(err)
+              );
+              if (res && typeof res.then === "function") {
+                res.then((buf) => { musicBuffer = buf; resolve(buf); }).catch(reject);
+              }
+            })
+            .catch(reject);
+        } catch (err) {
+          reject(err);
         }
-        const next = bgMusic.volume + step;
-        if (next >= target) {
-          bgMusic.volume = target;
-          clearInterval(fadeTimer);
-        } else {
-          bgMusic.volume = next;
+      });
+      return musicDecodePromise;
+    }
+
+    function setMusicPlayingUI(playing) {
+      musicPlaying = playing;
+      musicPillBtn.classList.toggle("playing", playing);
+    }
+
+    function startWebAudioLoop(ctx, buf) {
+      if (!soundEnabled || musicPlaying) return;
+      try {
+        if (musicSource) {
+          try { musicSource.stop(); } catch (_) {}
         }
-      }, 90);
+        const source = ctx.createBufferSource();
+        source.buffer = buf;
+        source.loop = true;
+
+        const gain = ctx.createGain();
+        const now = ctx.currentTime;
+        const targetVol = Math.max(0.05, Math.min(1, CONFIG.musicVolume || 0.45));
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(targetVol, now + 1.4);
+
+        source.connect(gain);
+        gain.connect(ctx.destination);
+        source.start(0, CONFIG.musicStartSeconds || 0);
+
+        musicSource = source;
+        musicGain = gain;
+        musicStarted = true;
+        setMusicPlayingUI(true);
+      } catch (_) {}
+    }
+
+    function stopAllMusic() {
+      if (musicSource) {
+        try { musicSource.stop(); } catch (_) {}
+        musicSource = null;
+      }
+      try { bgMusic.pause(); } catch (_) {}
+      setMusicPlayingUI(false);
     }
 
     function tryStartMusic() {
-      if (!CONFIG.musicFile || !soundEnabled) return;
-      if (musicStarted && !bgMusic.paused) return;
+      if (!CONFIG.musicFile || !soundEnabled || musicPlaying) return;
 
-      const doPlay = () => {
-        if (!musicStarted && CONFIG.musicStartSeconds > 0 && bgMusic.readyState >= 1) {
-          try {
-            bgMusic.currentTime = Math.min(
-              CONFIG.musicStartSeconds,
-              Math.max(0, (bgMusic.duration || CONFIG.musicStartSeconds) - 1)
-            );
-          } catch (_) {}
-        }
-        const promise = bgMusic.play();
-        if (promise && typeof promise.then === "function") {
-          promise
-            .then(() => {
-              musicStarted = true;
-              musicAvailable = true;
-              musicPillBtn.classList.remove("hidden");
-              fadeInMusic();
-            })
-            .catch(() => {});
-        }
-      };
+      // Unlock AudioContext synchronously inside the user gesture (critical for iPhone!)
+      const ctx = ensureAudio();
+      if (ctx) {
+        try {
+          // Play tiny silent buffer on iOS to unlock Web Audio immediately
+          const silent = ctx.createBuffer(1, 1, 22050);
+          const sNode = ctx.createBufferSource();
+          sNode.buffer = silent;
+          sNode.connect(ctx.destination);
+          sNode.start(0);
+        } catch (_) {}
 
-      if (bgMusic.readyState >= 1) {
-        doPlay();
-      } else {
-        bgMusic.addEventListener("loadedmetadata", doPlay, { once: true });
-        bgMusic.load();
+        if (musicBuffer) {
+          startWebAudioLoop(ctx, musicBuffer);
+          return;
+        }
+
+        getDecodedMusicBuffer(ctx)
+          .then((buf) => {
+            if (soundEnabled && !musicPlaying) {
+              startWebAudioLoop(ctx, buf);
+            }
+          })
+          .catch(() => {
+            // Fallback to native <audio> without resetting volume to 0 on iOS
+            try {
+              const p = bgMusic.play();
+              if (p && typeof p.then === "function") {
+                p.then(() => { musicStarted = true; setMusicPlayingUI(true); }).catch(() => {});
+              }
+            } catch (_) {}
+          });
+        return;
       }
+
+      // Fallback if Web Audio API is unavailable
+      try {
+        const p = bgMusic.play();
+        if (p && typeof p.then === "function") {
+          p.then(() => { musicStarted = true; setMusicPlayingUI(true); }).catch(() => {});
+        }
+      } catch (_) {}
     }
 
     musicPillBtn.addEventListener("click", () => {
-      if (bgMusic.paused) {
+      if (musicPlaying) {
+        stopAllMusic();
+      } else {
         soundEnabled = true;
         soundIcon.textContent = "🔊";
         soundLabel.textContent = "Som ligado";
         tryStartMusic();
-      } else {
-        bgMusic.pause();
       }
     });
 
@@ -1781,21 +1845,22 @@
       soundLabel.textContent = soundEnabled ? "Som ligado" : "Sem som";
       if (soundEnabled) {
         ensureAudio();
-        if (musicStarted && musicAvailable) {
-          bgMusic.play().then(fadeInMusic).catch(() => {});
-        }
+        tryStartMusic();
       } else {
-        bgMusic.pause();
+        stopAllMusic();
       }
     });
 
-    // Attempt to start music on the very first interaction anywhere on the page
-    document.addEventListener("pointerdown", function firstTapMusic() {
+    // Unlock audio on the very first touch/click anywhere on the page (iOS friendly)
+    function firstUserGestureUnlock() {
       tryStartMusic();
-      if (musicStarted) {
-        document.removeEventListener("pointerdown", firstTapMusic);
+      if (musicStarted && musicPlaying) {
+        document.removeEventListener("touchend", firstUserGestureUnlock);
+        document.removeEventListener("click", firstUserGestureUnlock);
       }
-    }, { passive: true });
+    }
+    document.addEventListener("touchend", firstUserGestureUnlock, { passive: true });
+    document.addEventListener("click", firstUserGestureUnlock, { passive: true });
 
     function isUnlockedNow() {
       return isTestUnlocked || Date.now() >= unlockMs;
