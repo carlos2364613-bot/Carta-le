@@ -1678,98 +1678,74 @@
       noise.stop(now + duration);
     }
 
-    // iOS-Safari & WhatsApp-WebView proof background music engine
-    // Uses Web Audio API (seamless loop + real GainNode fade-in on iPhone!)
-    // with synchronous <audio> fallback.
+    // Bulletproof audio engine: Chrome + iPhone Safari + WhatsApp WebView
     const bgMusic = document.getElementById("bgMusic");
     const musicPillBtn = document.getElementById("musicPillBtn");
     const musicPillText = document.getElementById("musicPillText");
     let musicStarted = false;
-    let musicAvailable = Boolean(CONFIG.musicFile);
+    let musicPlaying = false;
     let musicBuffer = null;
     let musicDecodePromise = null;
     let musicSource = null;
-    let musicGain = null;
-    let musicPlaying = false;
+
+    const songShortName = (CONFIG.musicTitle || "Música").split("—")[0].trim();
 
     if (CONFIG.musicFile) {
-      musicPillText.textContent = CONFIG.musicTitle.split("—")[0].trim();
+      musicPillText.textContent = songShortName;
       musicPillBtn.classList.remove("hidden");
       bgMusic.src = CONFIG.musicFile;
+      bgMusic.loop = true;
+      bgMusic.playsInline = true;
+      try {
+        bgMusic.volume = Math.max(0.1, Math.min(1, CONFIG.musicVolume || 0.45));
+      } catch (_) {}
+
+      bgMusic.addEventListener("playing", () => {
+        musicStarted = true;
+        setMusicPlayingUI(true);
+      });
+      bgMusic.addEventListener("pause", () => {
+        if (!musicSource) setMusicPlayingUI(false);
+      });
+    }
+
+    function setMusicPlayingUI(playing) {
+      musicPlaying = playing;
+      musicPillBtn.classList.toggle("playing", playing);
+      musicPillText.textContent = playing ? songShortName : "Tocar música";
     }
 
     function base64DataUriToArrayBuffer(dataUri) {
       const base64 = dataUri.split(",")[1];
       const binary = atob(base64);
-      const len = binary.length;
-      const bytes = new Uint8Array(len);
-      for (let i = 0; i < len; i++) {
-        bytes[i] = binary.charCodeAt(i);
-      }
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
       return bytes.buffer;
     }
 
     function getDecodedMusicBuffer(ctx) {
       if (musicBuffer) return Promise.resolve(musicBuffer);
       if (musicDecodePromise) return musicDecodePromise;
-      musicDecodePromise = new Promise((resolve, reject) => {
-        try {
-          let abPromise;
-          if (CONFIG.musicFile.startsWith("data:")) {
-            abPromise = Promise.resolve(base64DataUriToArrayBuffer(CONFIG.musicFile));
-          } else {
-            abPromise = fetch(CONFIG.musicFile).then((r) => r.arrayBuffer());
+      musicDecodePromise = Promise.resolve().then(() => {
+        const ab = CONFIG.musicFile.startsWith("data:")
+          ? base64DataUriToArrayBuffer(CONFIG.musicFile)
+          : null;
+        if (!ab) return fetch(CONFIG.musicFile).then((r) => r.arrayBuffer());
+        return ab;
+      }).then((ab) => {
+        const copy = ab.slice(0);
+        return new Promise((resolve, reject) => {
+          const res = ctx.decodeAudioData(
+            copy,
+            (buf) => { musicBuffer = buf; resolve(buf); },
+            (err) => reject(err)
+          );
+          if (res && typeof res.then === "function") {
+            res.then((buf) => { musicBuffer = buf; resolve(buf); }).catch(reject);
           }
-          abPromise
-            .then((ab) => {
-              const copy = ab.slice(0);
-              const res = ctx.decodeAudioData(
-                copy,
-                (buf) => { musicBuffer = buf; resolve(buf); },
-                (err) => reject(err)
-              );
-              if (res && typeof res.then === "function") {
-                res.then((buf) => { musicBuffer = buf; resolve(buf); }).catch(reject);
-              }
-            })
-            .catch(reject);
-        } catch (err) {
-          reject(err);
-        }
+        });
       });
       return musicDecodePromise;
-    }
-
-    function setMusicPlayingUI(playing) {
-      musicPlaying = playing;
-      musicPillBtn.classList.toggle("playing", playing);
-    }
-
-    function startWebAudioLoop(ctx, buf) {
-      if (!soundEnabled || musicPlaying) return;
-      try {
-        if (musicSource) {
-          try { musicSource.stop(); } catch (_) {}
-        }
-        const source = ctx.createBufferSource();
-        source.buffer = buf;
-        source.loop = true;
-
-        const gain = ctx.createGain();
-        const now = ctx.currentTime;
-        const targetVol = Math.max(0.05, Math.min(1, CONFIG.musicVolume || 0.45));
-        gain.gain.setValueAtTime(0.001, now);
-        gain.gain.linearRampToValueAtTime(targetVol, now + 1.4);
-
-        source.connect(gain);
-        gain.connect(ctx.destination);
-        source.start(0, CONFIG.musicStartSeconds || 0);
-
-        musicSource = source;
-        musicGain = gain;
-        musicStarted = true;
-        setMusicPlayingUI(true);
-      } catch (_) {}
     }
 
     function stopAllMusic() {
@@ -1781,51 +1757,88 @@
       setMusicPlayingUI(false);
     }
 
-    function tryStartMusic() {
-      if (!CONFIG.musicFile || !soundEnabled || musicPlaying) return;
-
-      // Unlock AudioContext synchronously inside the user gesture (critical for iPhone!)
-      const ctx = ensureAudio();
-      if (ctx) {
-        try {
-          // Play tiny silent buffer on iOS to unlock Web Audio immediately
-          const silent = ctx.createBuffer(1, 1, 22050);
-          const sNode = ctx.createBufferSource();
-          sNode.buffer = silent;
-          sNode.connect(ctx.destination);
-          sNode.start(0);
-        } catch (_) {}
-
-        if (musicBuffer) {
-          startWebAudioLoop(ctx, musicBuffer);
-          return;
-        }
-
-        getDecodedMusicBuffer(ctx)
-          .then((buf) => {
-            if (soundEnabled && !musicPlaying) {
-              startWebAudioLoop(ctx, buf);
-            }
-          })
-          .catch(() => {
-            // Fallback to native <audio> without resetting volume to 0 on iOS
-            try {
-              const p = bgMusic.play();
-              if (p && typeof p.then === "function") {
-                p.then(() => { musicStarted = true; setMusicPlayingUI(true); }).catch(() => {});
-              }
-            } catch (_) {}
-          });
-        return;
-      }
-
-      // Fallback if Web Audio API is unavailable
+    function tryStartNativeAudio() {
+      if (!CONFIG.musicFile || !soundEnabled || musicPlaying) return false;
       try {
         const p = bgMusic.play();
         if (p && typeof p.then === "function") {
-          p.then(() => { musicStarted = true; setMusicPlayingUI(true); }).catch(() => {});
+          p.then(() => {
+            musicStarted = true;
+            setMusicPlayingUI(true);
+          }).catch(() => {});
+          return true;
         }
       } catch (_) {}
+      return false;
+    }
+
+    function tryStartMusic() {
+      if (!CONFIG.musicFile || !soundEnabled || musicPlaying) return;
+
+      // 1) Try native <audio> directly INSIDE the user gesture (fastest on Chrome & desktop!)
+      try {
+        const playPromise = bgMusic.play();
+        if (playPromise && typeof playPromise.then === "function") {
+          playPromise
+            .then(() => {
+              musicStarted = true;
+              setMusicPlayingUI(true);
+            })
+            .catch(() => {
+              // 2) Fallback to Web Audio API (seamless loop + iOS Safari fallback)
+              startViaWebAudio();
+            });
+          return;
+        }
+      } catch (_) {}
+
+      startViaWebAudio();
+    }
+
+    function startViaWebAudio() {
+      if (!CONFIG.musicFile || !soundEnabled || musicPlaying) return;
+      const ctx = ensureAudio();
+      if (!ctx) return;
+
+      if (ctx.state === "suspended") {
+        ctx.resume().catch(() => {});
+      }
+
+      getDecodedMusicBuffer(ctx)
+        .then((buf) => {
+          if (!soundEnabled || musicPlaying) return;
+          if (ctx.state !== "running") {
+            return ctx.resume().then(() => {
+              if (!soundEnabled || musicPlaying) return;
+              launchBuffer(ctx, buf);
+            });
+          }
+          launchBuffer(ctx, buf);
+        })
+        .catch(() => {});
+    }
+
+    function launchBuffer(ctx, buf) {
+      if (musicSource) {
+        try { musicSource.stop(); } catch (_) {}
+      }
+      const source = ctx.createBufferSource();
+      source.buffer = buf;
+      source.loop = true;
+
+      const gain = ctx.createGain();
+      const now = ctx.currentTime;
+      const targetVol = Math.max(0.1, Math.min(1, CONFIG.musicVolume || 0.45));
+      gain.gain.setValueAtTime(0.01, now);
+      gain.gain.linearRampToValueAtTime(targetVol, now + 1.2);
+
+      source.connect(gain);
+      gain.connect(ctx.destination);
+      source.start(0, CONFIG.musicStartSeconds || 0);
+
+      musicSource = source;
+      musicStarted = true;
+      setMusicPlayingUI(true);
     }
 
     musicPillBtn.addEventListener("click", () => {
@@ -1851,16 +1864,12 @@
       }
     });
 
-    // Unlock audio on the very first touch/click anywhere on the page (iOS friendly)
+    // Unlock audio on first tap/click anywhere on the page
     function firstUserGestureUnlock() {
       tryStartMusic();
-      if (musicStarted && musicPlaying) {
-        document.removeEventListener("touchend", firstUserGestureUnlock);
-        document.removeEventListener("click", firstUserGestureUnlock);
-      }
     }
-    document.addEventListener("touchend", firstUserGestureUnlock, { passive: true });
-    document.addEventListener("click", firstUserGestureUnlock, { passive: true });
+    document.addEventListener("touchend", firstUserGestureUnlock, { passive: true, once: true });
+    document.addEventListener("click", firstUserGestureUnlock, { passive: true, once: true });
 
     function isUnlockedNow() {
       return isTestUnlocked || Date.now() >= unlockMs;
